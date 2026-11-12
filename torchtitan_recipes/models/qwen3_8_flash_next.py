@@ -89,6 +89,13 @@ def make_dist_muon_optimizer(
         raise ValueError(
             "The Flash-Next DistMuon policy does not support tensor parallelism yet"
         )
+    if parallelism.pipeline_parallel_degree > 1:
+        # TODO: OptimizersContainer builds groups per model part and raises
+        # when a pattern matches nothing there; this policy's DistMuon and PLE
+        # Adam patterns each miss some PP parts (e.g. tok_embeddings alone).
+        raise ValueError(
+            "The Flash-Next DistMuon policy does not support pipeline parallelism"
+        )
     owned = ComputeLayout(
         shardings_by_mesh_axis={MeshAxisName.DP_SHARD.value: Owned()},
         compute_dtype=torch.bfloat16,
