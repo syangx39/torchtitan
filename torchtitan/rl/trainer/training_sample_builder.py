@@ -6,19 +6,24 @@
 
 """Converts one generated rollout group into trainable training_samples.
 
-RolloutGroup -> group filters -> rollout_to_training_samples -> sample filters -> TrainingSampleGroup
+RolloutGroup -> zero-std group filter -> rollout filter -> rollout_to_training_samples -> sample filter
+-> TrainingSampleGroup
 """
 
+import logging
+import math
 import statistics
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
 from renderers import PlaceholderRange
-
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutGroup
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -79,6 +84,56 @@ class TrainingSampleGroup:
     metrics: list[m.Metric]
 
 
+def _select_rollouts_to_train(
+    rollouts: list[Rollout], *, drop_zero_advantage: bool
+) -> tuple[list[Rollout], list[m.Metric]]:
+    """Keep the rollouts that train, and count the others by reason.
+
+    Example, drop_zero_advantage=True:
+        [COMPLETED (advantage 0.5), ERROR_INFRA, COMPLETED (advantage 0)]
+        -> [the first one]; num_rollouts_dropped/untrainable = 1, num_rollouts_dropped/zero_advantage = 1
+    """
+    rollouts_to_train: list[Rollout] = []
+    num_rollouts_dropped: Counter[str] = Counter()
+    for rollout in rollouts:
+        # Never scored (e.g. ERROR_INFRA): no reward, no advantage.
+        if not rollout.status.is_trainable():
+            num_rollouts_dropped["untrainable"] += 1
+            continue
+
+        if any(len(turn.completion_token_ids) == 0 for turn in rollout.turns):
+            # A rollouter bug: a model call that shouldn't train belongs in the next turn's prompt.
+            logger.warning(
+                "rollout %s/rollout=%d has a turn with no completion; dropping it",
+                rollout.group_id,
+                rollout.rollout_id,
+            )
+            num_rollouts_dropped["empty_turn"] += 1
+            continue
+
+        # Advantage 0 adds nothing to the gradient, only tokens to the loss's token count.
+        # A scored rollout with no advantage is a rollouter bug: `rollout_to_training_samples` raises.
+        if (
+            drop_zero_advantage
+            and rollout.advantage is not None
+            and math.isclose(rollout.advantage, 0.0, abs_tol=1e-9)
+        ):
+            num_rollouts_dropped["zero_advantage"] += 1
+            continue
+
+        rollouts_to_train.append(rollout)
+
+    # One key per reason, e.g. training_sample_builder/num_rollouts_dropped/zero_advantage.
+    metrics = [
+        m.Metric(
+            f"training_sample_builder/num_rollouts_dropped/{reason}",
+            m.Sum(float(count)),
+        )
+        for reason, count in num_rollouts_dropped.items()
+    ]
+    return rollouts_to_train, metrics
+
+
 def _has_valid_loss_token(training_sample: TrainingSample) -> bool:
     """Return whether the shifted sample has a token usable by the RL loss."""
     loss_mask, logprobs = training_sample.loss_mask[1:], training_sample.logprobs[1:]
@@ -127,7 +182,8 @@ class TrainingSampleBuilder(Configurable):
         """TrainingSample builder filtering knobs."""
 
         drop_zero_std_reward_groups: bool = True
-        """Drop zero-reward-variance groups;"""
+        """Drop data with no learning signal: groups whose rewards all match, and rollouts whose
+        advantage is 0."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -142,31 +198,27 @@ class TrainingSampleBuilder(Configurable):
         """
         metrics: list[m.Metric] = list(rollout_group.metrics)
 
-        # TODO(async-rl): generalize these group-level filters into an ordered, user-pluggable filter
-        # list (e.g. drop groups with all-0 / all-1 advantage), run in sequence on each RolloutGroup.
-        # Failed generation: empty group carrying its failure metric.
-        if not rollout_group.rollouts:
-            return TrainingSampleGroup(
-                group_id=rollout_group.group_id, training_samples=[], metrics=metrics
-            )
+        # ======== Pick the rollouts to train ========
+        rollouts_to_train, dropped_metrics = _select_rollouts_to_train(
+            rollout_group.rollouts,
+            drop_zero_advantage=self.config.drop_zero_std_reward_groups,
+        )
+        metrics += dropped_metrics
 
-        # Untrainable: any sibling with no completion tokens -> drop the whole group
-        if any(
-            not any(len(turn.completion_token_ids) > 0 for turn in rollout.turns)
+        # ======== Drop the group if its rewards all match ========
+        # No learning signal across siblings. A group of N > 1 left with one scored rollout counts too.
+        rewards = [
+            rollout.reward
             for rollout in rollout_group.rollouts
-        ):
-            metrics.append(
-                m.Metric(
-                    "training_sample_builder/num_groups_dropped_untrainable", m.Sum(1.0)
-                )
-            )
+            if rollout.status.is_trainable()
+        ]
+        if not rewards:
             return TrainingSampleGroup(
                 group_id=rollout_group.group_id, training_samples=[], metrics=metrics
             )
-
-        # Zero-std reward: no learning signal across siblings.
-        rewards = [rollout.reward for rollout in rollout_group.rollouts]
-        is_zero_std = len(rewards) > 1 and statistics.pstdev(rewards) == 0.0
+        is_zero_std = (
+            len(rollout_group.rollouts) > 1 and statistics.pstdev(rewards) == 0.0
+        )
         metrics.append(
             m.Metric(
                 "rollout_reward/group_zero_std_frac",
@@ -183,24 +235,18 @@ class TrainingSampleBuilder(Configurable):
                 group_id=rollout_group.group_id, training_samples=[], metrics=metrics
             )
 
+        if not rollouts_to_train:
+            return TrainingSampleGroup(
+                group_id=rollout_group.group_id, training_samples=[], metrics=metrics
+            )
+
+        # ======== Build the training samples ========
         # One rollout may branch into multiple trainable training_samples.
         training_samples: list[TrainingSample] = []
-        unfiltered_training_samples: list[TrainingSample] = []
         branches_per_rollout: list[float] = []
         num_samples_dropped_no_valid_tokens = 0
-        num_rollouts_dropped_empty_completion = 0
-        for rollout in rollout_group.rollouts:
-            # A later turn with no completion (e.g. a request aborted before its first token): drop the
-            # rollout, so `rollout_to_training_samples` doesn't raise and stop the run.
-            if any(
-                len(rollout_turn.completion_token_ids) == 0
-                for rollout_turn in rollout.turns[1:]
-            ):
-                num_rollouts_dropped_empty_completion += 1
-                continue
-
+        for rollout in rollouts_to_train:
             rollout_training_samples = self.rollout_to_training_samples(rollout)
-            unfiltered_training_samples.extend(rollout_training_samples)
             kept = [
                 training_sample
                 for training_sample in rollout_training_samples
@@ -212,13 +258,6 @@ class TrainingSampleBuilder(Configurable):
             training_samples.extend(kept)
             branches_per_rollout.append(float(len(rollout_training_samples)))
 
-        if num_rollouts_dropped_empty_completion:
-            metrics.append(
-                m.Metric(
-                    "training_sample_builder/num_rollouts_dropped_empty_completion",
-                    m.Sum(float(num_rollouts_dropped_empty_completion)),
-                )
-            )
         if num_samples_dropped_no_valid_tokens:
             metrics.append(
                 m.Metric(
@@ -226,16 +265,19 @@ class TrainingSampleBuilder(Configurable):
                     m.Sum(float(num_samples_dropped_no_valid_tokens)),
                 )
             )
+        if not training_samples:
+            return TrainingSampleGroup(
+                group_id=rollout_group.group_id, training_samples=[], metrics=metrics
+            )
 
+        # ======== Group metrics ========
         min_policy_versions = [
-            training_sample.min_policy_version
-            for training_sample in unfiltered_training_samples
+            training_sample.min_policy_version for training_sample in training_samples
         ]
         max_policy_versions = [
-            training_sample.max_policy_version
-            for training_sample in unfiltered_training_samples
+            training_sample.max_policy_version for training_sample in training_samples
         ]
-        advantages = [rollout.advantage for rollout in rollout_group.rollouts]
+        advantages = [rollout.advantage for rollout in rollouts_to_train]
         metrics += [
             m.Metric(
                 "training_sample_builder/num_training_samples",
@@ -308,21 +350,7 @@ class TrainingSampleBuilder(Configurable):
         prev_images: tuple[PromptImage, ...] = ()
         prev_image_placeholders: tuple[PlaceholderRange, ...] = ()
 
-        # Skip if no completion (nothing to train on). This happens when the prompt is too
-        # long in the first turn, before any generation. We keep these rollouts for debugging.
-        # TODO(async-rl): confirm this signal actually reaches the rollout_recorder.
         for turn_idx, rollout_turn in enumerate(rollout.turns):
-            if len(rollout_turn.completion_token_ids) == 0:
-                if len(rollout.turns) == 1:
-
-                    continue
-
-                # empty rollouts should only happen when initial prompt is too long
-                raise ValueError(
-                    f"rollout {rollout.group_id}/rollout={rollout.rollout_id}: "
-                    f"non-final turn {turn_idx} has no completion"
-                )
-
             prompt_prefix_len = rollout_turn.prompt_prefix_len
             prompt_delta_token_ids = rollout_turn.prompt_delta_token_ids
 
